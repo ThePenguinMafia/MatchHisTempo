@@ -1044,8 +1044,9 @@ function UI.slider(parent, x, y, w, frac, opts, onRel)
     end }
 end
 
--- Footer: gradient separator line + decrypt-style animated credit
--- (same animation as Sakizu's footer, text: Penguin Mafia credit + UI credit).
+-- Footer: gradient separator line + animated credit.
+-- On each switch a scramble wave sweeps the old text left-to-right, and before
+-- it reaches the end the next credit decrypts in from the left behind it.
 local FOOTER_TARGETS = { "Made by Penguin Mafia", "discord: thepenguinmafia", "UI by Sakizu (XuYuwan)" }
 function UI.footer(root)
     local sep = UI.frame(root, nil, nil, nil, 1, {
@@ -1071,31 +1072,48 @@ function UI.footer(root)
     task.spawn(function()
         local chars = "!<>-_\\/[]{}=+*^?#01"
         local index = 1
+        local shown = FOOTER_TARGETS[1]
+        local function noiseChar()
+            local r = math.random(1, #chars)
+            return string.sub(chars, r, r)
+        end
         while alive do
-            local target = FOOTER_TARGETS[index]
-            index = index % #FOOTER_TARGETS + 1
-            for step = 0, #target * 2 do
-                if not alive then
-                    return
-                end
-                local revealed = math.floor(step / 2)
-                local out = {}
-                for i = 1, #target do
-                    if i <= revealed then
-                        out[i] = string.sub(target, i, i)
-                    else
-                        local r = math.random(1, #chars)
-                        out[i] = string.sub(chars, r, r)
-                    end
-                end
-                footer.Text = table.concat(out)
-                task.wait(0.073)
-            end
-            footer.Text = target
             local holdUntil = os.clock() + 6
             while alive and os.clock() < holdUntil do
                 task.wait(0.1)
             end
+            if not alive then
+                return
+            end
+            index = index % #FOOTER_TARGETS + 1
+            local target = FOOTER_TARGETS[index]
+            local len = math.max(#shown, #target)
+            local revealStart = math.floor(len * 0.55)
+            local lastStep = revealStart + len * 2
+            for step = 0, lastStep do
+                if not alive then
+                    return
+                end
+                local noiseFront = math.min(step, len)
+                local revealFront = 0
+                if step > revealStart then
+                    revealFront = math.min(len, math.floor((step - revealStart) / 2))
+                end
+                local out = {}
+                for i = 1, len do
+                    if i <= revealFront then
+                        out[i] = string.sub(target, i, i)
+                    elseif i <= noiseFront then
+                        out[i] = noiseChar()
+                    else
+                        out[i] = string.sub(shown, i, i)
+                    end
+                end
+                footer.Text = table.concat(out)
+                task.wait(0.06)
+            end
+            footer.Text = target
+            shown = target
         end
     end)
 end

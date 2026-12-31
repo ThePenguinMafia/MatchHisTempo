@@ -8,30 +8,49 @@
     Hotkey: RightShift shows/hides the window. "-" minimizes to a "T" icon.
     Close (x) unloads the UI and stops autoplay.
 
-    UI shell adapted from Sakizu AutoPlay (github.com/XuYuwan/Sakizu,
-    Scripts/JazzBand/AutoPlay.lua). Footer credit: "Made by Penguin Mafia".
+    UI shell adapted from Sakizu AutoPlay by Sakizu (XuYuwan)
+    (github.com/XuYuwan/Sakizu, Scripts/JazzBand/AutoPlay.lua).
+    Footer credit: "Made by Penguin Mafia".
     Game binding, timing engine and judgment roll are original.
 
     HOW IT WORKS
-      * Reads the live client session table (notes/done/missed/holds/throw)
-        through the Lane1 Pressed handler upvalues.
-      * Sends inputs by calling the game's own Lane1..4 Pressed/Released and
-        Duck Pressed InputAction handlers.
-      * Auto-duck presses Duck ~0.22 s before a chair lands (throw.endBeat).
+      * Finds the game's input handlers and the live session table by shape
+        (InputActions capture lane numbers; session table fields), not just
+        fixed names. Sends inputs by calling the game's own Pressed/Released
+        handlers.
+      * Auto-duck presses Duck when a chair lands within 0.40 s
+        (throw.endBeat, Duck.safe() window 0.10-0.55 s after press).
+      * Auto timing calibration: when Great/Good/Miss are 0, the mean judged
+        offset from session.offsets adjusts a hidden auto offset (STATUS:
+        TIMING row).
+      * Executor compatibility: needs getconnections + getupvalues (handles
+        .Function and .func connection objects). If they are missing, an
+        UNSUPPORTED EXECUTOR notice shows and autoplay stays off. If the game
+        changes shape, a GAME CHANGED notice shows and the engine stops.
       * MAIN tab: AUTO PLAY toggle, PRESET (FLAWLESS / CLEAN / HUMAN / CUSTOM),
         GREAT / GOOD / MISS chances, JITTER and OFFSET in ms. Editing a slider
         on a named preset copies it into CUSTOM and switches to CUSTOM.
-      * STATUS tab: engine, session, the SONG being played (round.song), the
-        SOLO instrument (solo.seat -> Shared.Band.Card, with (YOU) when it is
-        your solo), queue, hits, duck, hotkey.
-      * AUTO PLAY, the preset and the custom values are saved to
-        TEMPO/config.json (or tempo_config.json as fallback) in the executor
-        workspace and restored on the next load.
+      * STATUS tab: engine (PLAYING / SPECTATING / IDLE / WAITING), session,
+        SONG (round.song), SOLO instrument (solo.seat -> Shared.Band.Card,
+        with (YOU) when it is your solo), real COUNTS (P/G/M), STREAK,
+        DODGE (dodged / (dodged + chairs hit)), queue, TIMING (auto offset),
+        duck, hotkey.
+      * CONFIG tab: PANIC KEY (default RightControl, changeable; turns
+        AUTO PLAY off and releases held keys) and AUTO SAVE toggle.
+      * While spectating (session.watching) or during another player's solo
+        (soloStep Lead/Playing and solo.who ~= "You"), the engine shows
+        SPECTATING and sends no presses.
+      * AUTO PLAY, the preset, the custom values, the PANIC KEY and AUTO SAVE
+        are saved to TEMPO/config.json (or tempo_config.json as fallback) in
+        the executor workspace and restored on the next load.
 
     Verified live 2026-12-31: Flight of the Bumblebee 282/282 presses Perfect
     (the 4 Great on the results card are hold-note completions, a game rule);
-    Turkish March 252/252 Perfect; STATUS shows song + solo instrument.
-    Auto-duck had no live chair throw to test against yet.
+    Turkish March 252/252 Perfect; auto-duck dodged a real chair throw (press
+    at 0.393 s remaining, hit landed 0.411 s after press, Duck.safe() true);
+    spectate and other-player solo skip; autoplay with changed lane keybinds
+    (D,F,J,K,Space -> A,S,W,D,Space and back); STATUS real counts, CONFIG
+    panic key and auto save persistence.
 ]]
 
 local Players = game:GetService("Players")
@@ -88,6 +107,8 @@ local config = {
     autoplay = false,
     preset = "FLAWLESS",
     custom = { Great = 8, Good = 2, Miss = 0, Jitter = 12, Offset = 0 },
+    panicKey = "RightControl",
+    autoSave = true,
 }
 local configLoadFailed = false
 local lastSavedConfig = nil
@@ -95,6 +116,13 @@ local lastSavedConfig = nil
 local function clampParam(key, v)
     local lim = LIMITS[key]
     return math.clamp(math.floor(v + 0.5), lim[1], lim[2])
+end
+
+local function keyCodeFromName(name)
+    if type(name) ~= "string" then return nil end
+    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+    if ok and typeof(kc) == "EnumItem" then return kc end
+    return nil
 end
 
 local function writeConfigFile(encoded)
@@ -107,8 +135,9 @@ local function writeConfigFile(encoded)
     return pcall(writefile, CONFIG_FALLBACK, encoded)
 end
 
-local function saveConfig()
+local function saveConfig(force)
     if not writefile or configLoadFailed then return end
+    if not config.autoSave and not force then return end
     local ok, encoded = pcall(function() return HttpService:JSONEncode(config) end)
     if not ok or encoded == lastSavedConfig then return end
     if writeConfigFile(encoded) then
@@ -118,7 +147,7 @@ end
 
 local savePending = false
 local function queueSave()
-    if savePending then return end
+    if savePending or not config.autoSave then return end
     savePending = true
     task.delay(0.4, function()
         savePending = false
@@ -158,6 +187,13 @@ local function loadConfig()
             if type(decoded.custom[key]) == "number" then
                 config.custom[key] = clampParam(key, decoded.custom[key])
             end
+        end
+    end
+    if type(decoded.autoSave) == "boolean" then config.autoSave = decoded.autoSave end
+    if type(decoded.panicKey) == "string" then
+        local kc = keyCodeFromName(decoded.panicKey)
+        if kc and kc ~= Enum.KeyCode.Unknown then
+            config.panicKey = decoded.panicKey
         end
     end
 end
@@ -207,34 +243,186 @@ syncSettings()
 --
 -- Binding contract (used by stepEngine):
 --   Binding.name                  string
+--   Binding.refresh()             session table (found by shape) or nil; one
+--                                 getupvalues scan per call; sets shapeSuspect
 --   Binding.now()                 seconds, matches note.time
---   Binding.isActive()            true while a song session exists
---   Binding.runToken()            table; changes when a new run starts
---   Binding.epoch()               notes list table; change drops queued hits
---   Binding.poll(now)             array of { id = any, lane = 1..4, time = number }
---   Binding.hit(lane, judgment)   true if the press was emitted
+--   Binding.poll(session, now)    array of { id = any, lane = 1..4, time = number }
+--   Binding.hit(session, lane)    true if the press was emitted
 --   Binding.release()             release any held lanes
---   Binding.describe()            nil, or { song, level, soloCard, soloWho, soloStep }
+--   Binding.describe(session)     nil, or { song, level, soloCard, soloWho, soloStep }
 
 -- Deliberate non-perfect timing offsets (seconds) for the judgment roll.
 -- Great window is 0.028..0.05; Clean/GOOD late side is up to 0.15.
 local JUDGMENT_BIAS = { PERFECT = 0, GREAT = 0.038, GOOD = 0.075 }
 
--- Auto duck: press Duck when a chair lands in [DUCK_MIN_REMAIN, AUTO_DUCK_LEAD].
-local AUTO_DUCK_LEAD = 0.22
-local DUCK_MIN_REMAIN = 0.10
+-- Auto duck: the game accepts a dodge when Duck.safe() is true on the frame the
+-- chair lands: 0.10 s (Drop) <= time since the duck press < 0.55 s (Seconds).
+-- Press as soon as the chair lands within AUTO_DUCK_LEAD so a slow frame cannot
+-- skip a narrow window; the landing frame adds up to one frame, so 0.40 s
+-- lands ~0.40-0.45 s after the press (safe). DUCK_MIN_REMAIN lets a late press
+-- happen anyway (protects surprise-throw notes while ducking).
+local AUTO_DUCK_LEAD = 0.40
+local DUCK_MIN_REMAIN = 0.0
 
 local Binding = nil
 
+-- ── Executor compatibility ─────────────────────────────────────────────────
+-- TEMPO needs getconnections + getupvalues to read the game's own input
+-- handlers. Connection objects differ between executors: the handler function
+-- is found in .Function (most) or .func (some older ones).
+local SupportMissing = nil
+do
+    local missing = {}
+    if type(getconnections) ~= "function" then missing[#missing + 1] = "getconnections" end
+    if type(getupvalues) ~= "function" then missing[#missing + 1] = "getupvalues" end
+    if #missing > 0 then SupportMissing = table.concat(missing, " and ") end
+end
+
+local function connectionFunction(c)
+    if c == nil then return nil end
+    local okF, f = pcall(function() return c.Function end)
+    if okF and type(f) == "function" then return f end
+    local okf, f2 = pcall(function() return c.func end)
+    if okf and type(f2) == "function" then return f2 end
+    return nil
+end
+
+local function firstHandler(signal)
+    if signal == nil then return nil end
+    local ok, conns = pcall(getconnections, signal)
+    if not ok or type(conns) ~= "table" then return nil end
+    for _, c in ipairs(conns) do
+        local f = connectionFunction(c)
+        if f then return f end
+    end
+    return nil
+end
+
+-- ── Shape helpers (self-healing: fewer fixed names) ───────────────────────
+local SESSION_KEYS = {
+    "notes", "done", "missed", "jumped", "holds", "first", "resting", "rolled",
+    "level", "round", "solo", "soloStep", "hits", "misses", "perfects", "greats",
+    "streak", "offsets", "throw", "brain", "blanks", "inTune",
+}
+local function looksLikeSession(v)
+    return type(v) == "table"
+        and type(rawget(v, "notes")) == "table"
+        and type(rawget(v, "done")) == "table"
+        and rawget(v, "first") ~= nil
+end
+local function looseSessionScore(v)
+    if type(v) ~= "table" then return 0 end
+    local score = 0
+    for _, key in ipairs(SESSION_KEYS) do
+        if rawget(v, key) ~= nil then score += 1 end
+    end
+    return score
+end
+
+-- True while the player must not press: spectating a round (session.watching)
+-- or watching another player's solo (soloStep Lead/Playing, solo not yours).
+-- Mirrors the game's own press() guard.
+local function isWatchingSession(s)
+    if type(s) ~= "table" then return false end
+    if rawget(s, "watching") == true then return true end
+    local solo = rawget(s, "solo")
+    if type(solo) == "table" and solo.who ~= "You" then
+        local step = rawget(s, "soloStep")
+        return step == "Lead" or step == "Playing"
+    end
+    return false
+end
+
+-- An InputAction exposes Pressed / Released RBXScriptSignals.
+local function isAction(inst)
+    if typeof(inst) ~= "Instance" then return false end
+    local ok, pressed = pcall(function() return inst.Pressed end)
+    return ok and pressed ~= nil and typeof(pressed) == "RBXScriptSignal"
+end
+
+local function actionsIn(container)
+    local out = {}
+    if not container then return out end
+    local ok, children = pcall(function() return container:GetChildren() end)
+    if not ok or type(children) ~= "table" then return out end
+    for _, ch in ipairs(children) do
+        if isAction(ch) then out[#out + 1] = ch end
+    end
+    return out
+end
+
+local function findActionContainer()
+    local rs = game:GetService("ReplicatedStorage")
+    -- 1) The known InputContext name (fast native recursive lookup).
+    local known = rs:FindFirstChild("DrumContext", true)
+    if known and #actionsIn(known) >= 4 then return known end
+    -- 2) Shape: any folder-like container directly under ReplicatedStorage, or
+    --    one folder deep, that holds 4+ InputActions.
+    local tops = rs:GetChildren()
+    for _, top in ipairs(tops) do
+        if #actionsIn(top) >= 4 then return top end
+    end
+    for _, top in ipairs(tops) do
+        local cls = top.ClassName
+        if top:IsA("Folder") or cls == "InputContext" or cls == "Configuration" then
+            for _, mid in ipairs(top:GetChildren()) do
+                if #actionsIn(mid) >= 4 then return mid end
+            end
+        end
+    end
+    return nil
+end
+
+-- Lane number for an action. Shape first: the Pressed handler closure captures
+-- its lane number (1..4). Fall back to a trailing digit in the action name.
+local function laneOfAction(action, pressedHandler)
+    if string.find(string.lower(action.Name), "duck", 1, true) then return nil end
+    if type(pressedHandler) == "function" then
+        local ok, ups = pcall(getupvalues, pressedHandler)
+        if ok and type(ups) == "table" then
+            for _, v in pairs(ups) do
+                if type(v) == "number" and v >= 1 and v <= 4 and v == math.floor(v) then
+                    return v
+                end
+            end
+        end
+    end
+    local digit = string.match(action.Name, "(%d)%s*$")
+    local n = digit and tonumber(digit)
+    if n and n >= 1 and n <= 4 then return n end
+    return nil
+end
+
+local function collectFunctionUpvalues(handler, out)
+    if type(handler) ~= "function" then return end
+    local ok, ups = pcall(getupvalues, handler)
+    if not ok or type(ups) ~= "table" then return end
+    for _, v in pairs(ups) do
+        if type(v) == "function" and v ~= handler then
+            local dup = false
+            for _, e in ipairs(out) do
+                if e == v then dup = true break end
+            end
+            if not dup then out[#out + 1] = v end
+        end
+    end
+end
+
 local function resolveBinding()
     if not PlaceIsTarget then return nil end
+    if SupportMissing then return nil end
 
-    local client = nil
-    do
-        local okc, res = pcall(function()
-            return LocalPlayer.PlayerScripts:WaitForChild("Client", 5)
-        end)
-        if okc and typeof(res) == "Instance" then client = res end
+    -- Client script: known name first, else any script under PlayerScripts
+    -- that has a Clock or Controls child.
+    local playerScripts = LocalPlayer.PlayerScripts
+    local client = playerScripts:FindFirstChild("Client")
+    if not client then
+        for _, c in ipairs(playerScripts:GetChildren()) do
+            if c:FindFirstChild("Clock") or c:FindFirstChild("Controls") then
+                client = c
+                break
+            end
+        end
     end
     if not client then return nil end
 
@@ -251,84 +439,97 @@ local function resolveBinding()
     local Menus = tryRequire("Menus")
     if not Clock or type(Clock.now) ~= "function" then return nil end
 
-    local Tempo = nil
-    do
-        local sharedFolder = game:GetService("ReplicatedStorage"):FindFirstChild("Shared")
-        local m = sharedFolder and sharedFolder:FindFirstChild("Tempo")
-        if m then
-            local ok, mod = pcall(require, m)
-            if ok and type(mod) == "table" then Tempo = mod end
-        end
-    end
-
-    -- Shared.Band.Card maps a seat (solo.seat, e.g. "Alto1") to a display name.
-    local Band = nil
-    do
-        local sharedFolder = game:GetService("ReplicatedStorage"):FindFirstChild("Shared")
-        local m = sharedFolder and sharedFolder:FindFirstChild("Band")
-        if m then
-            local ok, mod = pcall(require, m)
-            if ok and type(mod) == "table" then Band = mod end
-        end
-    end
-
-    local ctx = game:GetService("ReplicatedStorage"):FindFirstChild("DrumContext")
-    if not ctx then return nil end
-
-    local laneActions = {}
-    for i = 1, 4 do
-        local a = ctx:FindFirstChild("Lane" .. i)
-        if not a then return nil end
-        laneActions[i] = a
-    end
-    local duckAction = ctx:FindFirstChild("Duck")
-
-    local function signalHandler(action, signalName)
-        if not action then return nil end
-        local ok, conns = pcall(getconnections, action[signalName])
-        if not ok or type(conns) ~= "table" then return nil end
-        for _, c in ipairs(conns) do
-            local okF, f = pcall(function() return c.Function end)
-            if okF and type(f) == "function" then return f end
-        end
+    local sharedFolder = game:GetService("ReplicatedStorage"):FindFirstChild("Shared")
+    local function tryRequireShared(name)
+        local m = sharedFolder and sharedFolder:FindFirstChild(name)
+        if not m then return nil end
+        local ok, mod = pcall(require, m)
+        if ok and type(mod) == "table" then return mod end
         return nil
     end
+    local Tempo = tryRequireShared("Tempo") -- optional: auto-duck timing
+    local Band = tryRequireShared("Band")   -- optional: solo seat display names
 
-    local pressedHandlers, releasedHandlers = {}, {}
-    for i = 1, 4 do
-        pressedHandlers[i] = signalHandler(laneActions[i], "Pressed")
-        releasedHandlers[i] = signalHandler(laneActions[i], "Released")
+    local container = findActionContainer()
+    if not container then return nil end
+    local actions = actionsIn(container)
+    if #actions < 4 then return nil end
+
+    -- Map InputActions to lanes 1..4 and Duck by handler shape, then by name.
+    local laneActions, pressedHandlers, releasedHandlers = {}, {}, {}
+    local extras = {}
+    for _, action in ipairs(actions) do
+        local pressed = firstHandler(action.Pressed)
+        local released = firstHandler(action.Released)
+        local lane = laneOfAction(action, pressed)
+        if lane and not laneActions[lane] then
+            laneActions[lane] = action
+            pressedHandlers[lane] = pressed
+            releasedHandlers[lane] = released
+        else
+            extras[#extras + 1] = { action = action, pressed = pressed, released = released }
+        end
     end
-    local duckHandler = signalHandler(duckAction, "Pressed")
-    if not pressedHandlers[1] then return nil end
-
-    -- Lane1.Pressed handler upvalues: [1] = press(lane) local function, [2] = lane.
-    local pressFn = nil
-    do
-        local okU, ups = pcall(getupvalues, pressedHandlers[1])
-        if okU and type(ups) == "table" then
-            for i = 1, #ups do
-                if type(ups[i]) == "function" then
-                    pressFn = ups[i]
-                    break
+    -- Name fallback for lanes the shape mapping left empty.
+    if not (laneActions[1] and laneActions[2] and laneActions[3] and laneActions[4]) then
+        for _, item in ipairs(extras) do
+            if not item.used then
+                local digit = string.match(item.action.Name, "(%d)%s*$")
+                local n = digit and tonumber(digit)
+                if n and n >= 1 and n <= 4 and not laneActions[n] then
+                    laneActions[n] = item.action
+                    pressedHandlers[n] = item.pressed
+                    releasedHandlers[n] = item.released
+                    item.used = true
                 end
             end
         end
     end
-    if not pressFn then return nil end
+    for i = 1, 4 do
+        if not laneActions[i] or not pressedHandlers[i] then return nil end
+    end
+    -- Duck: the extra action named "Duck", else the first unused extra action.
+    local duckAction, duckHandler = nil, nil
+    for _, item in ipairs(extras) do
+        if not item.used and item.action.Name == "Duck" then
+            duckAction, duckHandler = item.action, item.pressed
+            item.used = true
+            break
+        end
+    end
+    if not duckAction then
+        for _, item in ipairs(extras) do
+            if not item.used then
+                duckAction, duckHandler = item.action, item.pressed
+                break
+            end
+        end
+    end
 
-    -- The live session table is one of press()'s upvalues (Client main u4).
-    local function currentState()
-        local okU, ups = pcall(getupvalues, pressFn)
-        if not okU or type(ups) ~= "table" then return nil end
-        for i = 1, #ups do
-            local v = ups[i]
-            if type(v) == "table"
-                and type(rawget(v, "notes")) == "table"
-                and type(rawget(v, "done")) == "table"
-                and rawget(v, "first") ~= nil
-            then
-                return v
+    -- Press function candidates: function upvalues of the lane Pressed handlers.
+    local pressCandidates = {}
+    for i = 1, 4 do
+        collectFunctionUpvalues(pressedHandlers[i], pressCandidates)
+    end
+    if #pressCandidates == 0 then return nil end
+
+    -- The live session table is found by shape among the press function's
+    -- upvalues: a table with notes + done tables and a non-nil first.
+    local foundLoose = false
+    local function scanForSession()
+        foundLoose = false
+        for _, fn in ipairs(pressCandidates) do
+            local okU, ups = pcall(getupvalues, fn)
+            if okU and type(ups) == "table" then
+                for _, v in pairs(ups) do
+                    if type(v) == "table" then
+                        if looksLikeSession(v) then
+                            return v
+                        elseif looseSessionScore(v) >= 8 then
+                            foundLoose = true
+                        end
+                    end
+                end
             end
         end
         return nil
@@ -353,7 +554,8 @@ local function resolveBinding()
         end
     end
 
-    local binding = { name = "MHT.CLIENT" }
+    local binding = { name = "MHT.CLIENT", shapeSuspect = false }
+    local looseStrikes = 0
 
     function binding.now()
         local t = Clock.now()
@@ -365,29 +567,31 @@ local function resolveBinding()
         return t - delay
     end
 
-    function binding.isActive()
-        return currentState() ~= nil
+    -- One getupvalues scan per call. The engine calls this once per frame.
+    function binding.refresh()
+        local s = scanForSession()
+        if s ~= nil then
+            looseStrikes = 0
+            binding.shapeSuspect = false
+        elseif foundLoose then
+            looseStrikes += 1
+            binding.shapeSuspect = looseStrikes >= 3
+        else
+            looseStrikes = 0
+            binding.shapeSuspect = false
+        end
+        return s
     end
 
-    function binding.runToken()
-        return currentState()
-    end
-
-    function binding.epoch()
-        local s = currentState()
-        if not s then return nil end
-        return rawget(s, "notes")
-    end
-
-    function binding.poll(now)
-        local s = currentState()
-        if not s then return {} end
+    function binding.poll(s, now)
+        if type(s) ~= "table" then return {} end
 
         -- Auto duck: chair lands at throw.endBeat; press Duck in the safe lead.
-        local throw = s.throw
-        if throw and type(throw.endBeat) == "number" and Tempo and type(Tempo.seconds) == "function" then
+        local throw = rawget(s, "throw")
+        if type(throw) == "table" and type(throw.endBeat) == "number"
+            and Tempo and type(Tempo.seconds) == "function" and not isDucking() then
             local okT, endTime = pcall(Tempo.seconds, throw.endBeat)
-            if okT and type(endTime) == "number" and not isDucking() then
+            if okT and type(endTime) == "number" then
                 local remain = endTime - now
                 if remain <= AUTO_DUCK_LEAD and remain >= DUCK_MIN_REMAIN then
                     if duckHandler then
@@ -428,7 +632,7 @@ local function resolveBinding()
         return out
     end
 
-    function binding.hit(lane, judgment)
+    function binding.hit(s, lane)
         local press = pressedHandlers[lane]
         if not press then return false end
         if isDucking() then return false end
@@ -436,13 +640,16 @@ local function resolveBinding()
         local okP = pcall(press)
         if not okP then return false end
 
-        local s = currentState()
-        local holdIdx = s and type(s.holds) == "table" and s.holds[lane]
-        if holdIdx then
-            local note = s.notes[holdIdx]
-            if note and type(note.ends) == "number" then
-                pendingReleases[lane] = note.ends + 0.06
-                return true
+        if type(s) == "table" then
+            local holds = rawget(s, "holds")
+            local holdIdx = type(holds) == "table" and holds[lane]
+            if holdIdx then
+                local notes = rawget(s, "notes")
+                local note = type(notes) == "table" and notes[holdIdx] or nil
+                if note and type(note.ends) == "number" then
+                    pendingReleases[lane] = note.ends + 0.06
+                    return true
+                end
             end
         end
 
@@ -463,9 +670,8 @@ local function resolveBinding()
     --   solo.seat       seat with the solo this round (Shared.Band.Card name)
     --   solo.who        "You" or a player key (round.people[key].name)
     --   soloStep        Waiting / Lead / Playing / Done
-    function binding.describe()
-        local s = currentState()
-        if not s then return nil end
+    function binding.describe(s)
+        if type(s) ~= "table" then return nil end
         local round = rawget(s, "round")
         local song = nil
         if type(round) == "table" and type(round.song) == "string" then song = round.song end
@@ -508,11 +714,61 @@ local Engine = {
     state = "IDLE",
     runToken = nil,
     epoch = nil,
+    session = nil, -- last session table seen (for the STATUS tab)
     frameDt = 1 / 60, -- EMA of Heartbeat dt; shifts hits to the center of the frame
     seen = {},
     scheduled = {},
     lastError = nil,
+    autoOffset = 0, -- ms, learned from the game's own judged offsets
+    calSeen = 0,
+    calSum = 0,
+    calCount = 0,
 }
+
+local function resetCalibration()
+    Engine.calSeen = 0
+    Engine.calSum = 0
+    Engine.calCount = 0
+end
+
+-- Auto timing calibration. The client records every hit's judged offset (s)
+-- in session.offsets (only hits inside the Clean window). When the accuracy
+-- roll is pure PERFECT (Great/Good/Miss are 0), the mean of those offsets is
+-- the systematic timing error, so shift autoOffset against it. Cost: a little
+-- arithmetic only when the game added new samples.
+local function calibrate(session)
+    local offsets = rawget(session, "offsets")
+    if type(offsets) ~= "table" then return end
+    local n = #offsets
+    if n < Engine.calSeen then
+        resetCalibration()
+    end
+    if Settings.miss ~= 0 or Settings.good ~= 0 or Settings.great ~= 0 then
+        Engine.calSeen = n
+        Engine.calSum = 0
+        Engine.calCount = 0
+        return
+    end
+    if n > Engine.calSeen then
+        for i = Engine.calSeen + 1, n do
+            local v = offsets[i]
+            if type(v) == "number" and v == v and math.abs(v) <= 0.1 then
+                Engine.calSum += v
+                Engine.calCount += 1
+            end
+        end
+        Engine.calSeen = n
+    end
+    if Engine.calCount >= 30 then
+        local meanMs = (Engine.calSum / Engine.calCount) * 1000
+        Engine.calSum = 0
+        Engine.calCount = 0
+        if math.abs(meanMs) >= 3 then
+            local step = math.clamp(-meanMs * 0.6, -4, 4)
+            Engine.autoOffset = math.clamp(Engine.autoOffset + step, -30, 30)
+        end
+    end
+end
 
 local function rollJudgment(s)
     local miss = math.clamp(s.miss, 0, 100)
@@ -533,12 +789,17 @@ end
 local function stepEngine(now)
     local b = Binding
     if not b then
+        Engine.session = nil
         Engine.state = PlaceIsTarget and "UNBOUND" or "NOT IN GAME"
         Engine.queue = 0
         return
     end
-    local active = b.isActive()
-    local token = active and b.runToken() or nil
+    -- One getupvalues scan per frame: the session table is found by shape.
+    local okRef, session = pcall(b.refresh)
+    if not okRef then session = nil end
+    local active = type(session) == "table"
+    Engine.session = active and session or nil
+    local token = active and session or nil
     if token ~= Engine.runToken then
         Engine.runToken = token
         Engine.epoch = nil
@@ -546,20 +807,27 @@ local function stepEngine(now)
         Engine.scheduled = {}
         Engine.hits = 0
         Engine.misses = 0
+        resetCalibration()
         if not active then pcall(b.release) end
     end
-    if b.epoch then
-        local epoch = b.epoch()
-        if epoch ~= Engine.epoch then
-            -- Notes list was rebuilt (solo blanks changed): drop queued hits.
-            Engine.epoch = epoch
-            Engine.scheduled = {}
-        end
+    local epoch = active and rawget(session, "notes") or nil
+    if epoch ~= Engine.epoch then
+        -- Notes list was rebuilt (solo blanks changed): drop queued hits.
+        Engine.epoch = epoch
+        Engine.scheduled = {}
     end
     if not active then
         Engine.scheduled = {}
         Engine.state = "WAITING"
         Engine.queue = 0
+        return
+    end
+    if isWatchingSession(session) then
+        -- Spectating a round or watching another player's solo: send nothing.
+        Engine.scheduled = {}
+        Engine.state = "SPECTATING"
+        Engine.queue = 0
+        pcall(b.release)
         return
     end
     if not Settings.autoplay then
@@ -571,7 +839,7 @@ local function stepEngine(now)
     end
     Engine.state = "PLAYING"
 
-    local okPoll, notes = pcall(b.poll, now)
+    local okPoll, notes = pcall(b.poll, session, now)
     if okPoll and type(notes) == "table" then
         for _, n in ipairs(notes) do
             if not Engine.seen[n.id] then
@@ -586,8 +854,10 @@ local function stepEngine(now)
                 -- now >= due lands with offset in [due - note.time, due - note.time + frame).
                 -- Subtract half a frame to center offsets on note.time (measured live:
                 -- without it, dense songs and frame hiccups bias late -> Great).
+                -- autoOffset (learned) and Settings.offset (slider) both shift the hit.
                 local halfFrame = math.clamp(Engine.frameDt or (1 / 60), 0, 0.16) * 0.5
-                local due = n.time + (Settings.offset / 1000) + jitterSec + bias - halfFrame
+                local totalOffset = Settings.offset + Engine.autoOffset
+                local due = n.time + (totalOffset / 1000) + jitterSec + bias - halfFrame
                 Engine.scheduled[#Engine.scheduled + 1] = {
                     id = n.id,
                     lane = n.lane,
@@ -606,7 +876,7 @@ local function stepEngine(now)
                 -- Deliberate miss: do not hit, let the note pass.
                 Engine.misses += 1
             else
-                local okHit, didHit = pcall(b.hit, s.lane, s.judgment)
+                local okHit, didHit = pcall(b.hit, session, s.lane)
                 if okHit and didHit then
                     Engine.hits += 1
                 else
@@ -616,6 +886,7 @@ local function stepEngine(now)
         end
     end
     Engine.queue = #Engine.scheduled
+    calibrate(session)
 end
 
 -- ── UI toolkit (layout follows reference/Sakizu_AutoPlay.lua) ──────────────
@@ -896,19 +1167,24 @@ UI.footer(root)
 
 local mainPage = UI.frame(root, 0, 60, ROOT_W, 216, { BackgroundTransparency = 1 })
 local statusPage = UI.frame(root, 0, 60, ROOT_W, 216, { BackgroundTransparency = 1, Visible = false })
+local configPage = UI.frame(root, 0, 60, ROOT_W, 216, { BackgroundTransparency = 1, Visible = false })
 local tabBtns = {}
 local setTab
 local setDropdown = function() end
-tabBtns.MAIN = UI.button(root, 10, 34, 99, 22, { Text = "MAIN", BackgroundColor3 = WHITE, TextColor3 = DARK })
-tabBtns.STATUS = UI.button(root, 115, 34, 99, 22, { Text = "STATUS" })
+tabBtns.MAIN = UI.button(root, 8, 34, 66, 22, { Text = "MAIN", BackgroundColor3 = WHITE, TextColor3 = DARK })
+tabBtns.STATUS = UI.button(root, 79, 34, 66, 22, { Text = "STATUS" })
+tabBtns.CONFIG = UI.button(root, 150, 34, 66, 22, { Text = "CONFIG" })
+local pages = { MAIN = mainPage, STATUS = statusPage, CONFIG = configPage }
 setTab = function(name)
-    local isMain = name ~= "STATUS"
-    mainPage.Visible = isMain
-    statusPage.Visible = not isMain
-    tabBtns.MAIN.BackgroundColor3 = isMain and WHITE or DARK
-    tabBtns.MAIN.TextColor3 = isMain and DARK or WHITE
-    tabBtns.STATUS.BackgroundColor3 = isMain and DARK or WHITE
-    tabBtns.STATUS.TextColor3 = isMain and WHITE or DARK
+    if not pages[name] then name = "MAIN" end
+    for key, page in pairs(pages) do
+        page.Visible = key == name
+    end
+    for key, btn in pairs(tabBtns) do
+        local on = key == name
+        btn.BackgroundColor3 = on and WHITE or DARK
+        btn.TextColor3 = on and DARK or WHITE
+    end
     setDropdown(false)
 end
 for name, btn in pairs(tabBtns) do
@@ -1065,6 +1341,11 @@ local function makeSetting(def)
             if switched or config.custom[entry.key] ~= value then
                 config.custom[entry.key] = value
                 syncSettings()
+                if entry.key == "Offset" then
+                    -- Manual offset trim: start auto timing calibration over.
+                    Engine.autoOffset = 0
+                    resetCalibration()
+                end
                 queueSave()
             end
             valueLabel.Text = entry.format(value)
@@ -1078,17 +1359,77 @@ end
 refreshSliders()
 refreshSlidersHook = refreshSliders
 
+-- ── CONFIG page: panic key + auto save (saved with the rest of the config) ──
+local panicListening = false
+local KEY_LABELS = {
+    RightControl = "RIGHT CTRL", LeftControl = "LEFT CTRL",
+    RightShift = "RIGHT SHIFT", LeftShift = "LEFT SHIFT",
+    Backspace = "BACKSPACE", Return = "ENTER", Escape = "ESC",
+    Up = "UP", Down = "DOWN", Left = "LEFT", Right = "RIGHT",
+}
+local function keyDisplayName(name)
+    if not keyCodeFromName(name) then return "NONE" end
+    return KEY_LABELS[name] or string.upper(name)
+end
+
+local panicRow = UI.button(configPage, 10, 6, 260, 28,
+    { Size = UDim2.new(1, -20, 0, 28), BackgroundColor3 = HEAD, BorderSizePixel = 0, Active = true, AutoButtonColor = false })
+UI.new("UIStroke", panicRow, { Color = LINE, Thickness = 1 })
+UI.label(panicRow, "PANIC KEY", 10, 0, 90, 28,
+    { TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GREY })
+local panicValue = UI.label(panicRow, "", 0, 0, 126, 28,
+    { Position = UDim2.new(1, -136, 0, 0), Size = UDim2.fromOffset(126, 28),
+        TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = WHITE })
+UI.label(configPage, "TURNS AUTO PLAY OFF AND RELEASES KEYS", 10, 40, 204, 14,
+    { Size = UDim2.new(1, -20, 0, 14), Font = Enum.Font.Code, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GREY })
+local panicHint = UI.label(configPage, "", 10, 58, 204, 14,
+    { Size = UDim2.new(1, -20, 0, 14), Font = Enum.Font.Code, TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GREY })
+
+local function refreshPanicVisual()
+    if panicListening then
+        panicValue.Text = "PRESS A KEY..."
+        panicValue.TextColor3 = GREY
+        panicRow.BackgroundColor3 = ROWHL
+        panicHint.Text = "ESC CANCELS. LANE KEYS BLOCKED."
+    else
+        panicValue.Text = keyDisplayName(config.panicKey)
+        panicValue.TextColor3 = WHITE
+        panicRow.BackgroundColor3 = HEAD
+        panicHint.Text = "CLICK PANIC KEY TO CHANGE."
+    end
+end
+panicRow.Activated:Connect(function()
+    panicListening = not panicListening
+    refreshPanicVisual()
+end)
+refreshPanicVisual()
+
+local autoSaveVisual
+autoSaveVisual = UI.toggle(configPage, "AUTO SAVE", 92, config.autoSave, {
+    onSet = function(v)
+        config.autoSave = v == true
+        saveConfig(true)
+        autoSaveVisual(config.autoSave, false)
+    end,
+})
+UI.label(configPage, "SAVES PRESET, SLIDERS, AUTO PLAY AND PANIC KEY TO TEMPO/config.json", 10, 128, 204, 40,
+    { Size = UDim2.new(1, -20, 0, 40), Font = Enum.Font.Code, TextSize = 10,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top, TextColor3 = GREY })
+
 -- ── STATUS page ────────────────────────────────────────────────────────────
 local statusValues = {}
 local function addStatusRow(y, label, compact)
-    local row = UI.frame(statusPage, 10, y, 204, 22, { BackgroundColor3 = HEAD })
+    local row = UI.frame(statusPage, 10, y, 204, 18, { BackgroundColor3 = HEAD })
     UI.new("UIStroke", row, { Color = LINE, Thickness = 1 })
-    UI.label(row, label, 8, 0, 60, 22,
-        { TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GREY })
-    local valueWidth = compact and 150 or 120
-    local value = UI.label(row, "-", 0, 0, valueWidth, 22,
-        { Position = UDim2.new(1, -(valueWidth + 8), 0, 0), Size = UDim2.fromOffset(valueWidth, 22),
-            TextSize = compact and 10 or 12, TextTruncate = Enum.TextTruncate.AtEnd,
+    UI.label(row, label, 8, 0, 58, 18,
+        { TextSize = 10, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = GREY })
+    local valueWidth = compact and 148 or 132
+    local value = UI.label(row, "-", 0, 0, valueWidth, 18,
+        { Position = UDim2.new(1, -(valueWidth + 6), 0, 0), Size = UDim2.fromOffset(valueWidth, 18),
+            TextSize = 10, TextTruncate = Enum.TextTruncate.AtEnd,
             TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = WHITE })
     return value
 end
@@ -1097,13 +1438,16 @@ local statusOrder = {
     { key = "session", label = "SESSION" },
     { key = "song", label = "SONG", compact = true },
     { key = "solo", label = "SOLO", compact = true },
+    { key = "counts", label = "COUNTS" },
+    { key = "streak", label = "STREAK" },
+    { key = "dodge", label = "DODGE" },
     { key = "queue", label = "QUEUE" },
-    { key = "hits", label = "HITS" },
+    { key = "timing", label = "TIMING" },
     { key = "duck", label = "DUCK" },
     { key = "hotkey", label = "HOTKEY" },
 }
 for i, def in ipairs(statusOrder) do
-    statusValues[def.key] = addStatusRow(4 + (i - 1) * 26, def.label, def.compact)
+    statusValues[def.key] = addStatusRow(2 + (i - 1) * 19, def.label, def.compact)
 end
 
 local function refreshStatus()
@@ -1111,7 +1455,7 @@ local function refreshStatus()
     statusValues.session.Text = Binding and Binding.name or "PENDING"
     local info = nil
     if Binding and type(Binding.describe) == "function" then
-        local ok, res = pcall(Binding.describe)
+        local ok, res = pcall(Binding.describe, Engine.session)
         if ok and type(res) == "table" then info = res end
     end
     if info and type(info.song) == "string" and #info.song > 0 then
@@ -1129,7 +1473,28 @@ local function refreshStatus()
         statusValues.solo.Text = "-"
     end
     statusValues.queue.Text = tostring(Engine.queue)
-    statusValues.hits.Text = tostring(Engine.hits) .. " / " .. tostring(Engine.hits + Engine.misses)
+    -- Real counts from the game's own session table (not the engine counters).
+    local s = Engine.session
+    if type(s) == "table" then
+        local function num(v) return type(v) == "number" and v or 0 end
+        local dodged = num(rawget(s, "dodged"))
+        local chairs = num(rawget(s, "chairs"))
+        statusValues.counts.Text = "P " .. num(rawget(s, "perfects"))
+            .. "  G " .. num(rawget(s, "greats"))
+            .. "  M " .. num(rawget(s, "misses"))
+        statusValues.streak.Text = tostring(num(rawget(s, "streak"))) .. " / " .. tostring(num(rawget(s, "bestStreak")))
+        statusValues.dodge.Text = tostring(dodged) .. " / " .. tostring(dodged + chairs)
+    else
+        statusValues.counts.Text = "-"
+        statusValues.streak.Text = "-"
+        statusValues.dodge.Text = "-"
+    end
+    local autoMs = math.floor(Engine.autoOffset + 0.5)
+    if autoMs > 0 then
+        statusValues.timing.Text = "+" .. autoMs .. "ms"
+    else
+        statusValues.timing.Text = tostring(autoMs) .. "ms"
+    end
     statusValues.duck.Text = Binding and "AUTO" or "-"
     statusValues.hotkey.Text = "R-SHIFT"
 end
@@ -1197,7 +1562,7 @@ minBtn.Activated:Connect(function()
     iconBtn.Visible = true
 end)
 
-local shiftIsLaneKey = false
+local controlsMod = nil
 do
     local okC, client = pcall(function() return LocalPlayer.PlayerScripts:FindFirstChild("Client") end)
     if okC and client then
@@ -1205,20 +1570,46 @@ do
         if ctrl then
             local okK, mod = pcall(require, ctrl)
             if okK and type(mod) == "table" and type(mod.keys) == "function" then
-                local okKeys, keys = pcall(mod.keys)
-                if okKeys and type(keys) == "table" then
-                    for _, k in ipairs(keys) do
-                        if k == "RightShift" then shiftIsLaneKey = true end
-                    end
-                end
+                controlsMod = mod
             end
         end
     end
 end
+local function laneKeySet()
+    local set = {}
+    if controlsMod then
+        local okKeys, keys = pcall(controlsMod.keys)
+        if okKeys and type(keys) == "table" then
+            for _, k in ipairs(keys) do set[k] = true end
+        end
+    end
+    return set
+end
+local shiftIsLaneKey = laneKeySet().RightShift == true
 
 connect(UserInputService.InputBegan:Connect(function(input, processed)
-    if shiftIsLaneKey then return end
-    if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+    -- CONFIG tab: capture the next keyboard key as the panic key.
+    if panicListening then
+        if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+            if input.KeyCode == Enum.KeyCode.Escape then
+                panicListening = false
+                refreshPanicVisual()
+            else
+                local kname = input.KeyCode.Name
+                if laneKeySet()[kname] then
+                    panicHint.Text = "LANE KEY - PICK ANOTHER."
+                else
+                    panicListening = false
+                    config.panicKey = kname
+                    refreshPanicVisual()
+                    saveConfig()
+                end
+            end
+        end
+        return
+    end
+    -- UI hotkey: RightShift shows/hides the window (unless it is a lane key).
+    if not shiftIsLaneKey and not processed and input.KeyCode == Enum.KeyCode.RightShift then
         if iconBtn.Visible then
             iconBtn.Visible = false
             root.Visible = true
@@ -1228,6 +1619,12 @@ connect(UserInputService.InputBegan:Connect(function(input, processed)
         end
         if not root.Visible then
             setDropdown(false)
+        end
+    end
+    -- Panic key: turns AUTO PLAY off (and releases held lanes).
+    if not processed and input.KeyCode == keyCodeFromName(config.panicKey) then
+        if config.autoplay then
+            setAutoPlay(false, true)
         end
     end
 end))
@@ -1265,42 +1662,114 @@ closeBtn.Activated:Connect(function()
     cleanup()
 end)
 
--- ── Engine loop + status loop ──────────────────────────────────────────────
-local resolveClock = 0
-if PlaceIsTarget then
-    Binding = resolveBinding()
+-- ── Notice overlay + fatal stop ────────────────────────────────────────────
+local noticeTitle, noticeBody = nil, nil
+local engineConn = nil
+local function showNotice(title, body)
+    setDropdown(false)
+    if not noticeTitle then
+        local frame = UI.button(root, 0, 32, nil, nil, {
+            Position = UDim2.new(0, 2, 0, 32), Size = UDim2.new(1, -4, 0, 242),
+            BackgroundColor3 = DARK, BorderColor3 = LINE, BorderSizePixel = 2,
+            AutoButtonColor = false, ZIndex = 50 })
+        UI.new("UIStroke", frame, { Color = LINE, Thickness = 1 })
+        noticeTitle = UI.label(frame, title, 10, 10, nil, 20, {
+            Size = UDim2.new(1, -20, 0, 20), ZIndex = 51,
+            TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = WHITE })
+        noticeBody = UI.label(frame, body, 10, 36, nil, nil, {
+            Size = UDim2.new(1, -20, 1, -46), ZIndex = 51,
+            Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextYAlignment = Enum.TextYAlignment.Top, TextColor3 = GREY })
+    else
+        noticeTitle.Text = title
+        noticeBody.Text = body
+    end
 end
 
-connect(RunService.Heartbeat:Connect(function(dt)
-    local ok, err = pcall(function()
-        if type(dt) == "number" and dt > 0 then
-            Engine.frameDt += (math.clamp(dt, 1 / 240, 0.25) - Engine.frameDt) * 0.08
-        end
-        if not Binding and PlaceIsTarget then
-            resolveClock += dt or 0
-            if resolveClock >= 1 then
-                resolveClock = 0
-                Binding = resolveBinding()
-            end
-        end
-        if Binding then
-            local okNow, now = pcall(Binding.now)
-            if okNow and type(now) == "number" then
-                stepEngine(now)
-            end
-        else
-            stepEngine(0)
-        end
-    end)
-    if not ok then
-        Engine.state = "ERROR"
-        local msg = tostring(err)
-        if Engine.lastError ~= msg then
-            Engine.lastError = msg
-            warn("[TEMPO] engine error: " .. msg)
-        end
+local function stopWithNotice(state, title, body)
+    Engine.state = state
+    Engine.queue = 0
+    if Binding and Binding.release then
+        pcall(Binding.release)
     end
-end))
+    if engineConn then
+        pcall(function() engineConn:Disconnect() end)
+        engineConn = nil
+    end
+    showNotice(title, body)
+    pcall(refreshStatus)
+end
+
+-- ── Engine loop + status loop ──────────────────────────────────────────────
+local resolveClock = 0
+local resolveAttempts = 0
+local MAX_RESOLVE_ATTEMPTS = 25 -- 1 resolve try per second, then "game changed"
+local errorStreak = 0
+
+if SupportMissing then
+    showNotice("UNSUPPORTED EXECUTOR",
+        "This executor is missing " .. SupportMissing .. ".\n\nTEMPO needs both to read the game's note handlers and send keys. Autoplay is off.\n\nTry a desktop executor that has them, for example Potassium.\n\nPress x to close.")
+    Engine.state = "UNSUPPORTED"
+    refreshStatus()
+elseif not PlaceIsTarget then
+    showNotice("WRONG GAME",
+        "TEMPO only works in Match His Tempo (place 111601589237975).\n\nJoin that game and run the script again.\n\nPress x to close.")
+    Engine.state = "NOT IN GAME"
+    refreshStatus()
+else
+    Binding = resolveBinding()
+    engineConn = connect(RunService.Heartbeat:Connect(function(dt)
+        if cleaned then return end
+        local ok, err = pcall(function()
+            if type(dt) == "number" and dt > 0 then
+                Engine.frameDt += (math.clamp(dt, 1 / 240, 0.25) - Engine.frameDt) * 0.08
+            end
+            if not Binding then
+                resolveClock += dt or 0
+                if resolveClock >= 1 then
+                    resolveClock = 0
+                    resolveAttempts += 1
+                    Binding = resolveBinding()
+                    if Binding then
+                        errorStreak = 0
+                    elseif resolveAttempts >= MAX_RESOLVE_ATTEMPTS then
+                        stopWithNotice("GAME CHANGED", "GAME CHANGED",
+                            "TEMPO could not find the game's note handlers (InputActions or the Client modules).\n\nMatch His Tempo probably updated, so this script needs a new version.\n\nAutoplay is off. Press x to close and check github.com/ThePenguinMafia/MatchHisTempo for an update.")
+                        return
+                    end
+                end
+            end
+            if Binding then
+                local okNow, now = pcall(Binding.now)
+                if okNow and type(now) == "number" then
+                    stepEngine(now)
+                end
+                if Binding.shapeSuspect then
+                    stopWithNotice("GAME CHANGED", "GAME CHANGED",
+                        "TEMPO found session-like data, but its fields no longer match what the script expects.\n\nMatch His Tempo probably updated, so this script needs a new version.\n\nAutoplay is off. Press x to close and check github.com/ThePenguinMafia/MatchHisTempo for an update.")
+                    return
+                end
+            else
+                stepEngine(0)
+            end
+            errorStreak = 0
+        end)
+        if not ok then
+            Engine.state = "ERROR"
+            local msg = tostring(err)
+            if Engine.lastError ~= msg then
+                Engine.lastError = msg
+                warn("[TEMPO] engine error: " .. msg)
+            end
+            errorStreak += 1
+            if errorStreak >= 60 then
+                stopWithNotice("SCRIPT ERROR", "SCRIPT ERROR",
+                    "TEMPO hit repeated errors and stopped.\n\n" .. string.sub(msg, 1, 140) .. "\n\nMatch His Tempo may have changed. Press x to close.")
+            end
+        end
+    end))
+end
 
 local statusClock = 0
 connect(RunService.Heartbeat:Connect(function(dt)

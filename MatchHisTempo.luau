@@ -10,7 +10,8 @@
 
     UI shell adapted from Sakizu AutoPlay by Sakizu (XuYuwan)
     (github.com/XuYuwan/Sakizu, Scripts/JazzBand/AutoPlay.lua).
-    Footer credit: "Made by Penguin Mafia".
+    Footer cycles: "Made by Penguin Mafia", "discord: thepenguinmafia",
+    "UI by Sakizu (XuYuwan)".
     Game binding, timing engine and judgment roll are original.
 
     HOW IT WORKS
@@ -1044,8 +1045,8 @@ function UI.slider(parent, x, y, w, frac, opts, onRel)
 end
 
 -- Footer: gradient separator line + decrypt-style animated credit
--- (same animation as Sakizu's footer, text changed to the Penguin Mafia credit).
-local FOOTER_TARGETS = { "Made by Penguin Mafia", "discord: thepenguinmafia" }
+-- (same animation as Sakizu's footer, text: Penguin Mafia credit + UI credit).
+local FOOTER_TARGETS = { "Made by Penguin Mafia", "discord: thepenguinmafia", "UI by Sakizu (XuYuwan)" }
 function UI.footer(root)
     local sep = UI.frame(root, nil, nil, nil, 1, {
         Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -32),

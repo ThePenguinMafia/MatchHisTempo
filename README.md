@@ -2,8 +2,6 @@
 
 Autoplay and accuracy UI for **Match His Tempo** (Roblox, place `111601589237975`).
 
-Discord: `thepenguinmafia`
-
 ## Load
 
 Run this in your executor while Match His Tempo is open:

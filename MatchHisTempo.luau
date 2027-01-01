@@ -17,12 +17,11 @@ local TARGET_PLACE_ID = 111601589237975
 local LocalPlayer = Players.LocalPlayer
 local PlaceIsTarget = game.PlaceId == TARGET_PLACE_ID
 
--- Re-execution: tear down a previous instance first.
+-- tear down previous instance
 if type(shared.__TempoUnload) == "function" then
     pcall(shared.__TempoUnload)
 end
 
--- ── Theme / font ──────────────────────────────────────────────────────────
 local WHITE = Color3.fromRGB(237, 237, 237)
 local GREY = Color3.fromRGB(138, 138, 138)
 local DARK = Color3.fromRGB(13, 13, 13)
@@ -31,8 +30,6 @@ local ROWHL = Color3.fromRGB(30, 30, 30)
 local LINE = Color3.fromRGB(58, 58, 58)
 local PX = Enum.Font.Arcade
 
--- ── Presets / config ───────────────────────────────────────────────────────
--- Accuracy model: MISS, then GOOD, then GREAT, else PERFECT.
 local PRESET_NAMES = { "FLAWLESS", "CLEAN", "HUMAN", "CUSTOM" }
 local PRESETS = {
     FLAWLESS = { Great = 0, Good = 0, Miss = 0, Jitter = 6, Offset = 0 },
@@ -127,7 +124,6 @@ local function loadConfig()
     if not raw then return end
     local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
     if not ok or type(decoded) ~= "table" then
-        -- Broken file: keep the defaults. The next save overwrites it.
         return
     end
     if type(decoded.autoplay) == "boolean" then config.autoplay = decoded.autoplay end
@@ -152,14 +148,13 @@ local function loadConfig()
 end
 loadConfig()
 
--- Engine-facing snapshot of the active settings (read every frame by stepEngine).
 local Settings = {
     autoplay = false,
     great = 0,
     good = 0,
     miss = 0,
-    jitter = 6, -- ms, random [-jitter, +jitter] added to each hit time
-    offset = 0, -- ms, added to every hit time (positive = later)
+    jitter = 6, -- ms
+    offset = 0, -- ms, + is later
 }
 
 local function currentParams()
@@ -178,18 +173,15 @@ local function syncSettings()
 end
 syncSettings()
 
--- ── Game binding ──────────────────────────────────────────────────────────
--- Timing offsets (seconds) for non-perfect judgments.
+-- seconds
 local JUDGMENT_BIAS = { PERFECT = 0, GREAT = 0.038, GOOD = 0.075 }
 
--- Auto duck: press Duck when the chair lands within this many seconds.
 local AUTO_DUCK_LEAD = 0.40
 local DUCK_MIN_REMAIN = 0.0
 
 local Binding = nil
 
--- ── Executor compatibility ─────────────────────────────────────────────────
--- Handler function is in .Function on most executors, .func on some older ones.
+-- .Function on most executors, .func on older ones
 local SupportMissing = nil
 do
     local missing = {}
@@ -218,7 +210,6 @@ local function firstHandler(signal)
     return nil
 end
 
--- ── Shape helpers ─────────────────────────────────────────────────────────
 local SESSION_KEYS = {
     "notes", "done", "missed", "jumped", "holds", "first", "resting", "rolled",
     "level", "round", "solo", "soloStep", "hits", "misses", "perfects", "greats",
@@ -239,7 +230,6 @@ local function looseSessionScore(v)
     return score
 end
 
--- Spectating a round or someone else's solo: send nothing.
 local function isWatchingSession(s)
     if type(s) ~= "table" then return false end
     if rawget(s, "watching") == true then return true end
@@ -251,7 +241,6 @@ local function isWatchingSession(s)
     return false
 end
 
--- An InputAction exposes Pressed / Released RBXScriptSignals.
 local function isAction(inst)
     if typeof(inst) ~= "Instance" then return false end
     local ok, pressed = pcall(function() return inst.Pressed end)
@@ -271,11 +260,10 @@ end
 
 local function findActionContainer()
     local rs = game:GetService("ReplicatedStorage")
-    -- 1) The known InputContext name (fast native recursive lookup).
+    -- 1) known name
     local known = rs:FindFirstChild("DrumContext", true)
     if known and #actionsIn(known) >= 4 then return known end
-    -- 2) Shape: any folder-like container directly under ReplicatedStorage, or
-    --    one folder deep, that holds 4+ InputActions.
+    -- 2) shape: container with 4+ actions, up to one folder deep
     local tops = rs:GetChildren()
     for _, top in ipairs(tops) do
         if #actionsIn(top) >= 4 then return top end
@@ -291,8 +279,7 @@ local function findActionContainer()
     return nil
 end
 
--- Lane number for an action. Shape first: the Pressed handler closure captures
--- its lane number (1..4). Fall back to a trailing digit in the action name.
+-- lane from handler upvalues, else trailing digit in the name
 local function laneOfAction(action, pressedHandler)
     if string.find(string.lower(action.Name), "duck", 1, true) then return nil end
     if type(pressedHandler) == "function" then
@@ -330,8 +317,7 @@ local function resolveBinding()
     if not PlaceIsTarget then return nil end
     if SupportMissing then return nil end
 
-    -- Client script: known name first, else any script under PlayerScripts
-    -- that has a Clock or Controls child.
+    -- known Client, else any script with Clock or Controls
     local playerScripts = LocalPlayer.PlayerScripts
     local client = playerScripts:FindFirstChild("Client")
     if not client then
@@ -373,7 +359,6 @@ local function resolveBinding()
     local actions = actionsIn(container)
     if #actions < 4 then return nil end
 
-    -- Map InputActions to lanes 1..4 and Duck by handler shape, then by name.
     local laneActions, pressedHandlers, releasedHandlers = {}, {}, {}
     local extras = {}
     for _, action in ipairs(actions) do
@@ -388,7 +373,6 @@ local function resolveBinding()
             extras[#extras + 1] = { action = action, pressed = pressed, released = released }
         end
     end
-    -- Name fallback for lanes the shape mapping left empty.
     if not (laneActions[1] and laneActions[2] and laneActions[3] and laneActions[4]) then
         for _, item in ipairs(extras) do
             if not item.used then
@@ -406,7 +390,6 @@ local function resolveBinding()
     for i = 1, 4 do
         if not laneActions[i] or not pressedHandlers[i] then return nil end
     end
-    -- Duck: the extra action named "Duck", else the first unused extra action.
     local duckAction, duckHandler = nil, nil
     for _, item in ipairs(extras) do
         if not item.used and item.action.Name == "Duck" then
@@ -424,14 +407,12 @@ local function resolveBinding()
         end
     end
 
-    -- Press function candidates: function upvalues of the lane Pressed handlers.
     local pressCandidates = {}
     for i = 1, 4 do
         collectFunctionUpvalues(pressedHandlers[i], pressCandidates)
     end
     if #pressCandidates == 0 then return nil end
 
-    -- Session table: found by shape among the press function's upvalues.
     local foundLoose = false
     local function scanForSession()
         foundLoose = false
@@ -484,7 +465,7 @@ local function resolveBinding()
         return t - delay
     end
 
-    -- One getupvalues scan per call. The engine calls this once per frame.
+    -- one getupvalues scan per frame
     function binding.refresh()
         local s = scanForSession()
         if s ~= nil then
@@ -503,7 +484,7 @@ local function resolveBinding()
     function binding.poll(s, now)
         if type(s) ~= "table" then return {} end
 
-        -- Auto duck: chair lands at throw.endBeat; press Duck in the safe lead.
+        -- endBeat = chair landing time
         local throw = rawget(s, "throw")
         if type(throw) == "table" and type(throw.endBeat) == "number"
             and Tempo and type(Tempo.seconds) == "function" and not isDucking() then
@@ -520,7 +501,6 @@ local function resolveBinding()
             end
         end
 
-        -- Release holds once they passed note.ends (+ small margin).
         for lane, at in pairs(pendingReleases) do
             if now >= at then
                 pendingReleases[lane] = nil
@@ -528,7 +508,6 @@ local function resolveBinding()
             end
         end
 
-        -- Upcoming, unresolved lane notes in time order (notes are sorted).
         local notes = s.notes
         local first = s.first or 1
         local done = s.done or {}
@@ -581,7 +560,6 @@ local function resolveBinding()
         end
     end
 
-    -- Song + solo info for the STATUS tab.
     function binding.describe(s)
         if type(s) ~= "table" then return nil end
         local round = rawget(s, "round")
@@ -626,12 +604,12 @@ local Engine = {
     state = "IDLE",
     runToken = nil,
     epoch = nil,
-    session = nil, -- last session table seen (for the STATUS tab)
-    frameDt = 1 / 60, -- EMA of Heartbeat dt; shifts hits to the center of the frame
+    session = nil, -- for STATUS tab
+    frameDt = 1 / 60, -- EMA of Heartbeat dt
     seen = {},
     scheduled = {},
     lastError = nil,
-    autoOffset = 0, -- ms, learned from the game's own judged offsets
+    autoOffset = 0, -- ms, learned from judged offsets
     calSeen = 0,
     calSum = 0,
     calCount = 0,
@@ -643,7 +621,7 @@ local function resetCalibration()
     Engine.calCount = 0
 end
 
--- Auto timing: with a pure PERFECT roll, shift autoOffset by the mean of session.offsets.
+-- pure PERFECT roll: trim autoOffset by mean of session.offsets
 local function calibrate(session)
     local offsets = rawget(session, "offsets")
     if type(offsets) ~= "table" then return end
@@ -702,7 +680,6 @@ local function stepEngine(now)
         Engine.queue = 0
         return
     end
-    -- One getupvalues scan per frame: the session table is found by shape.
     local okRef, session = pcall(b.refresh)
     if not okRef then session = nil end
     local active = type(session) == "table"
@@ -720,7 +697,7 @@ local function stepEngine(now)
     end
     local epoch = active and rawget(session, "notes") or nil
     if epoch ~= Engine.epoch then
-        -- Notes list was rebuilt (solo blanks changed): drop queued hits.
+        -- notes rebuilt: drop queued hits
         Engine.epoch = epoch
         Engine.scheduled = {}
     end
@@ -731,7 +708,6 @@ local function stepEngine(now)
         return
     end
     if isWatchingSession(session) then
-        -- Spectating a round or watching another player's solo: send nothing.
         Engine.scheduled = {}
         Engine.state = "SPECTATING"
         Engine.queue = 0
@@ -758,7 +734,7 @@ local function stepEngine(now)
                 if bias > 0 then
                     bias = bias * ((math.random() < 0.5) and -1 or 1)
                 end
-                -- Judge clock ticks once per frame; subtract half a frame to center the hit.
+                -- judge clock ticks per frame: subtract half a frame to center
                 local halfFrame = math.clamp(Engine.frameDt or (1 / 60), 0, 0.16) * 0.5
                 local totalOffset = Settings.offset + Engine.autoOffset
                 local due = n.time + (totalOffset / 1000) + jitterSec + bias - halfFrame
@@ -792,7 +768,6 @@ local function stepEngine(now)
     calibrate(session)
 end
 
--- ── UI toolkit ────────────────────────────────────────────────────────────
 local connections = {}
 local function connect(conn)
     connections[#connections + 1] = conn
@@ -946,7 +921,6 @@ function UI.slider(parent, x, y, w, frac, opts, onRel)
     end }
 end
 
--- Footer: gradient line + animated credit that scrambles into the next one.
 local FOOTER_TARGETS = { "Made by Penguin Mafia", "discord: thepenguinmafia", "UI by Sakizu (XuYuwan)" }
 function UI.footer(root)
     local sep = UI.frame(root, nil, nil, nil, 1, {
@@ -1018,7 +992,6 @@ function UI.footer(root)
     end)
 end
 
--- ── Root window ────────────────────────────────────────────────────────────
 local gui = Instance.new("ScreenGui")
 gui.Name = "TempoUI"
 gui.ResetOnSpawn = false
@@ -1112,7 +1085,6 @@ for name, btn in pairs(tabBtns) do
     end)
 end
 
--- ── MAIN page: AUTO PLAY, PRESET, sliders ──────────────────────────────────
 local autoPlayVisual
 local function setAutoPlay(on, userAction)
     config.autoplay = on == true
@@ -1261,7 +1233,7 @@ local function makeSetting(def)
                 config.custom[entry.key] = value
                 syncSettings()
                 if entry.key == "Offset" then
-                    -- Manual offset trim: start auto timing calibration over.
+                    -- manual offset: restart auto timing
                     Engine.autoOffset = 0
                     resetCalibration()
                 end
@@ -1278,7 +1250,6 @@ end
 refreshSliders()
 refreshSlidersHook = refreshSliders
 
--- ── CONFIG page: panic key + auto save ─────────────────────────────────────
 local panicListening = false
 local KEY_LABELS = {
     RightControl = "RIGHT CTRL", LeftControl = "LEFT CTRL",
@@ -1338,7 +1309,6 @@ UI.label(configPage, "SAVES PRESET, SLIDERS, AUTO PLAY AND PANIC KEY TO TEMPO/co
         TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left,
         TextYAlignment = Enum.TextYAlignment.Top, TextColor3 = GREY })
 
--- ── STATUS page ────────────────────────────────────────────────────────────
 local statusValues = {}
 local function addStatusRow(y, label, compact)
     local row = UI.frame(statusPage, 10, y, 204, 18, { BackgroundColor3 = HEAD })
@@ -1392,7 +1362,7 @@ local function refreshStatus()
         statusValues.solo.Text = "-"
     end
     statusValues.queue.Text = tostring(Engine.queue)
-    -- Real counts from the game's own session table (not the engine counters).
+    -- real counts from the game, not engine counters
     local s = Engine.session
     if type(s) == "table" then
         local function num(v) return type(v) == "number" and v or 0 end
@@ -1418,7 +1388,6 @@ local function refreshStatus()
     statusValues.hotkey.Text = "R-SHIFT"
 end
 
--- ── Window controls: minimize icon, drag, hotkey, cleanup ──────────────────
 local function makeDraggable(handle, target)
     local active, dragStart, frameStart = nil, nil, nil
     handle.InputBegan:Connect(function(inp)
@@ -1507,7 +1476,6 @@ end
 local shiftIsLaneKey = laneKeySet().RightShift == true
 
 connect(UserInputService.InputBegan:Connect(function(input, processed)
-    -- CONFIG tab: capture the next keyboard key as the panic key.
     if panicListening then
         if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
             if input.KeyCode == Enum.KeyCode.Escape then
@@ -1527,7 +1495,6 @@ connect(UserInputService.InputBegan:Connect(function(input, processed)
         end
         return
     end
-    -- UI hotkey: RightShift shows/hides the window (unless it is a lane key).
     if not shiftIsLaneKey and not processed and input.KeyCode == Enum.KeyCode.RightShift then
         if iconBtn.Visible then
             iconBtn.Visible = false
@@ -1540,7 +1507,6 @@ connect(UserInputService.InputBegan:Connect(function(input, processed)
             setDropdown(false)
         end
     end
-    -- Panic key: turns AUTO PLAY off (and releases held lanes).
     if not processed and input.KeyCode == keyCodeFromName(config.panicKey) then
         if config.autoplay then
             setAutoPlay(false, true)
@@ -1581,7 +1547,6 @@ closeBtn.Activated:Connect(function()
     cleanup()
 end)
 
--- ── Notice overlay + fatal stop ────────────────────────────────────────────
 local noticeTitle, noticeBody = nil, nil
 local engineConn = nil
 local function showNotice(title, body)
@@ -1620,10 +1585,9 @@ local function stopWithNotice(state, title, body)
     pcall(refreshStatus)
 end
 
--- ── Engine loop + status loop ──────────────────────────────────────────────
 local resolveClock = 0
 local resolveAttempts = 0
-local MAX_RESOLVE_ATTEMPTS = 25 -- 1 resolve try per second, then "game changed"
+local MAX_RESOLVE_ATTEMPTS = 25 -- 1 try/s, then GAME CHANGED
 local errorStreak = 0
 
 if SupportMissing then

@@ -1,57 +1,10 @@
 --!nonstrict
 --[[
-    TEMPO - Match His Tempo (Roblox) autoplay + accuracy control
+    TEMPO - autoplay + accuracy UI for Match His Tempo (place 111601589237975)
     Made by Penguin Mafia (discord: thepenguinmafia)
-
-    Game: Match His Tempo (place 111601589237975, by Blending In)
     Load: loadstring(game:HttpGet("https://raw.githubusercontent.com/ThePenguinMafia/MatchHisTempo/main/MatchHisTempo.luau"))()
-    Hotkey: RightShift shows/hides the window. "-" minimizes to a "T" icon.
-    Close (x) unloads the UI and stops autoplay.
-
-    UI shell adapted from Sakizu AutoPlay by Sakizu (XuYuwan)
-    (github.com/XuYuwan/Sakizu, Scripts/JazzBand/AutoPlay.lua).
-    Footer cycles: "Made by Penguin Mafia", "discord: thepenguinmafia",
-    "UI by Sakizu (XuYuwan)".
-    Game binding, timing engine and judgment roll are original.
-
-    HOW IT WORKS
-      * Finds the game's input handlers and the live session table by shape
-        (InputActions capture lane numbers; session table fields), not just
-        fixed names. Sends inputs by calling the game's own Pressed/Released
-        handlers.
-      * Auto-duck presses Duck when a chair lands within 0.40 s
-        (throw.endBeat, Duck.safe() window 0.10-0.55 s after press).
-      * Auto timing calibration: when Great/Good/Miss are 0, the mean judged
-        offset from session.offsets adjusts a hidden auto offset (STATUS:
-        TIMING row).
-      * Executor compatibility: needs getconnections + getupvalues (handles
-        .Function and .func connection objects). If they are missing, an
-        UNSUPPORTED EXECUTOR notice shows and autoplay stays off. If the game
-        changes shape, a GAME CHANGED notice shows and the engine stops.
-      * MAIN tab: AUTO PLAY toggle, PRESET (FLAWLESS / CLEAN / HUMAN / CUSTOM),
-        GREAT / GOOD / MISS chances, JITTER and OFFSET in ms. Editing a slider
-        on a named preset copies it into CUSTOM and switches to CUSTOM.
-      * STATUS tab: engine (PLAYING / SPECTATING / IDLE / WAITING), session,
-        SONG (round.song), SOLO instrument (solo.seat -> Shared.Band.Card,
-        with (YOU) when it is your solo), real COUNTS (P/G/M), STREAK,
-        DODGE (dodged / (dodged + chairs hit)), queue, TIMING (auto offset),
-        duck, hotkey.
-      * CONFIG tab: PANIC KEY (default RightControl, changeable; turns
-        AUTO PLAY off and releases held keys) and AUTO SAVE toggle.
-      * While spectating (session.watching) or during another player's solo
-        (soloStep Lead/Playing and solo.who ~= "You"), the engine shows
-        SPECTATING and sends no presses.
-      * AUTO PLAY, the preset, the custom values, the PANIC KEY and AUTO SAVE
-        are saved to TEMPO/config.json (or tempo_config.json as fallback) in
-        the executor workspace and restored on the next load.
-
-    Verified live 2026-12-31: Flight of the Bumblebee 282/282 presses Perfect
-    (the 4 Great on the results card are hold-note completions, a game rule);
-    Turkish March 252/252 Perfect; auto-duck dodged a real chair throw (press
-    at 0.393 s remaining, hit landed 0.411 s after press, Duck.safe() true);
-    spectate and other-player solo skip; autoplay with changed lane keybinds
-    (D,F,J,K,Space -> A,S,W,D,Space and back); STATUS real counts, CONFIG
-    panic key and auto save persistence.
+    Hotkey: RightShift shows/hides the window. "-" minimizes to a "T" icon. "x" unloads.
+    UI shell adapted from Sakizu AutoPlay by Sakizu (XuYuwan): github.com/XuYuwan/Sakizu
 ]]
 
 local Players = game:GetService("Players")
@@ -69,7 +22,7 @@ if type(shared.__TempoUnload) == "function" then
     pcall(shared.__TempoUnload)
 end
 
--- ── Theme / font (Sakizu palette: reference/Sakizu_AutoPlay.lua) ───────────
+-- ── Theme / font ──────────────────────────────────────────────────────────
 local WHITE = Color3.fromRGB(237, 237, 237)
 local GREY = Color3.fromRGB(138, 138, 138)
 local DARK = Color3.fromRGB(13, 13, 13)
@@ -79,8 +32,7 @@ local LINE = Color3.fromRGB(58, 58, 58)
 local PX = Enum.Font.Arcade
 
 -- ── Presets / config ───────────────────────────────────────────────────────
--- Slider ranges follow the Sakizu UI (see reference/Sakizu_AutoPlay.lua).
--- Accuracy model: MISS chance, then GOOD chance, then GREAT chance, else PERFECT.
+-- Accuracy model: MISS, then GOOD, then GREAT, else PERFECT.
 local PRESET_NAMES = { "FLAWLESS", "CLEAN", "HUMAN", "CUSTOM" }
 local PRESETS = {
     FLAWLESS = { Great = 0, Good = 0, Miss = 0, Jitter = 6, Offset = 0 },
@@ -226,51 +178,18 @@ local function syncSettings()
 end
 syncSettings()
 
--- ── Game binding (Match His Tempo, place 111601589237975) ──────────────────
--- Provenance (client scripts dumped 2026-12-31 via Potassium decompiler):
---   Client.Controls: builds InputContext "DrumContext" (ReplicatedStorage) with
---     InputActions Lane1..Lane4 and Duck. Pressed/Released handlers call the
---     Client script's local press(lane) / release(lane) and duck().
---   Client main (press): judgeTime = Clock.now() - Menus.tvDelay();
---     Judge.tap(notes, done, first, lane, judgeTime, reach) -> verdict.
---   Shared.Judge + Shared.Config.Timing: |offset| <= 0.028 Perfect,
---     <= 0.05 Great, else Clean (shown as GOOD) up to Late 0.15, else Miss.
---     offset = judgeTime - note.time.
---   Shared.Song.notes: { beat, time, ends, lane (1..4), accent }.
---   Client.Duck + Config.Duck: a duck is safe at chair land when
---     Drop (0.1 s) <= time since duck press <= Seconds (0.55 s).
---   Client autoPlay()/autoDuck() only run when RunService:IsStudio() with
---     workspace attributes, so they never run in a live client.
---
--- Binding contract (used by stepEngine):
---   Binding.name                  string
---   Binding.refresh()             session table (found by shape) or nil; one
---                                 getupvalues scan per call; sets shapeSuspect
---   Binding.now()                 seconds, matches note.time
---   Binding.poll(session, now)    array of { id = any, lane = 1..4, time = number }
---   Binding.hit(session, lane)    true if the press was emitted
---   Binding.release()             release any held lanes
---   Binding.describe(session)     nil, or { song, level, soloCard, soloWho, soloStep }
-
--- Deliberate non-perfect timing offsets (seconds) for the judgment roll.
--- Great window is 0.028..0.05; Clean/GOOD late side is up to 0.15.
+-- ── Game binding ──────────────────────────────────────────────────────────
+-- Timing offsets (seconds) for non-perfect judgments.
 local JUDGMENT_BIAS = { PERFECT = 0, GREAT = 0.038, GOOD = 0.075 }
 
--- Auto duck: the game accepts a dodge when Duck.safe() is true on the frame the
--- chair lands: 0.10 s (Drop) <= time since the duck press < 0.55 s (Seconds).
--- Press as soon as the chair lands within AUTO_DUCK_LEAD so a slow frame cannot
--- skip a narrow window; the landing frame adds up to one frame, so 0.40 s
--- lands ~0.40-0.45 s after the press (safe). DUCK_MIN_REMAIN lets a late press
--- happen anyway (protects surprise-throw notes while ducking).
+-- Auto duck: press Duck when the chair lands within this many seconds.
 local AUTO_DUCK_LEAD = 0.40
 local DUCK_MIN_REMAIN = 0.0
 
 local Binding = nil
 
 -- ── Executor compatibility ─────────────────────────────────────────────────
--- TEMPO needs getconnections + getupvalues to read the game's own input
--- handlers. Connection objects differ between executors: the handler function
--- is found in .Function (most) or .func (some older ones).
+-- Handler function is in .Function on most executors, .func on some older ones.
 local SupportMissing = nil
 do
     local missing = {}
@@ -299,7 +218,7 @@ local function firstHandler(signal)
     return nil
 end
 
--- ── Shape helpers (self-healing: fewer fixed names) ───────────────────────
+-- ── Shape helpers ─────────────────────────────────────────────────────────
 local SESSION_KEYS = {
     "notes", "done", "missed", "jumped", "holds", "first", "resting", "rolled",
     "level", "round", "solo", "soloStep", "hits", "misses", "perfects", "greats",
@@ -320,9 +239,7 @@ local function looseSessionScore(v)
     return score
 end
 
--- True while the player must not press: spectating a round (session.watching)
--- or watching another player's solo (soloStep Lead/Playing, solo not yours).
--- Mirrors the game's own press() guard.
+-- Spectating a round or someone else's solo: send nothing.
 local function isWatchingSession(s)
     if type(s) ~= "table" then return false end
     if rawget(s, "watching") == true then return true end
@@ -514,8 +431,7 @@ local function resolveBinding()
     end
     if #pressCandidates == 0 then return nil end
 
-    -- The live session table is found by shape among the press function's
-    -- upvalues: a table with notes + done tables and a non-nil first.
+    -- Session table: found by shape among the press function's upvalues.
     local foundLoose = false
     local function scanForSession()
         foundLoose = false
@@ -665,12 +581,7 @@ local function resolveBinding()
         end
     end
 
-    -- Song + solo info for the STATUS tab, read from the live session table:
-    --   round.song      song name (e.g. "Turkish March")
-    --   level.Name      chart level (e.g. "Soloist")
-    --   solo.seat       seat with the solo this round (Shared.Band.Card name)
-    --   solo.who        "You" or a player key (round.people[key].name)
-    --   soloStep        Waiting / Lead / Playing / Done
+    -- Song + solo info for the STATUS tab.
     function binding.describe(s)
         if type(s) ~= "table" then return nil end
         local round = rawget(s, "round")
@@ -732,11 +643,7 @@ local function resetCalibration()
     Engine.calCount = 0
 end
 
--- Auto timing calibration. The client records every hit's judged offset (s)
--- in session.offsets (only hits inside the Clean window). When the accuracy
--- roll is pure PERFECT (Great/Good/Miss are 0), the mean of those offsets is
--- the systematic timing error, so shift autoOffset against it. Cost: a little
--- arithmetic only when the game added new samples.
+-- Auto timing: with a pure PERFECT roll, shift autoOffset by the mean of session.offsets.
 local function calibrate(session)
     local offsets = rawget(session, "offsets")
     if type(offsets) ~= "table" then return end
@@ -851,11 +758,7 @@ local function stepEngine(now)
                 if bias > 0 then
                     bias = bias * ((math.random() < 0.5) and -1 or 1)
                 end
-                -- The judge clock advances once per frame, so a hit fired at
-                -- now >= due lands with offset in [due - note.time, due - note.time + frame).
-                -- Subtract half a frame to center offsets on note.time (measured live:
-                -- without it, dense songs and frame hiccups bias late -> Great).
-                -- autoOffset (learned) and Settings.offset (slider) both shift the hit.
+                -- Judge clock ticks once per frame; subtract half a frame to center the hit.
                 local halfFrame = math.clamp(Engine.frameDt or (1 / 60), 0, 0.16) * 0.5
                 local totalOffset = Settings.offset + Engine.autoOffset
                 local due = n.time + (totalOffset / 1000) + jitterSec + bias - halfFrame
@@ -874,7 +777,6 @@ local function stepEngine(now)
         if now >= s.due then
             table.remove(Engine.scheduled, i)
             if s.judgment == "MISS" then
-                -- Deliberate miss: do not hit, let the note pass.
                 Engine.misses += 1
             else
                 local okHit, didHit = pcall(b.hit, session, s.lane)
@@ -890,7 +792,7 @@ local function stepEngine(now)
     calibrate(session)
 end
 
--- ── UI toolkit (layout follows reference/Sakizu_AutoPlay.lua) ──────────────
+-- ── UI toolkit ────────────────────────────────────────────────────────────
 local connections = {}
 local function connect(conn)
     connections[#connections + 1] = conn
@@ -1044,9 +946,7 @@ function UI.slider(parent, x, y, w, frac, opts, onRel)
     end }
 end
 
--- Footer: gradient separator line + animated credit.
--- On each switch a scramble wave sweeps the old text left-to-right, and before
--- it reaches the end the next credit decrypts in from the left behind it.
+-- Footer: gradient line + animated credit that scrambles into the next one.
 local FOOTER_TARGETS = { "Made by Penguin Mafia", "discord: thepenguinmafia", "UI by Sakizu (XuYuwan)" }
 function UI.footer(root)
     local sep = UI.frame(root, nil, nil, nil, 1, {
@@ -1378,7 +1278,7 @@ end
 refreshSliders()
 refreshSlidersHook = refreshSliders
 
--- ── CONFIG page: panic key + auto save (saved with the rest of the config) ──
+-- ── CONFIG page: panic key + auto save ─────────────────────────────────────
 local panicListening = false
 local KEY_LABELS = {
     RightControl = "RIGHT CTRL", LeftControl = "LEFT CTRL",
